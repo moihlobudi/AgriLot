@@ -1,0 +1,435 @@
+--- PAGE 1 ---
+CANONICAL DATABASE SCHEMA
+AgriLot Platform
+Revised Logical & Physical Data Model — Aligned to Enterprise BRS v2.0
+Version
+2.0 — Canonical (post SQL Server review revision)
+Source Inputs
+Enterprise BRS v2.0 + 44-table SQL Server review export
+Target Engine
+PostgreSQL 15+ (primary) · SQL Server 2016+ compatible guidance
+Design Principles
+Money in minor units · Status machines · Composite FKs · Immutable audit · POPIA isolation
+Date
+27 November 2026
+This document revises and consolidates the AgriLot data model. It takes the stronger patterns from the 44-table SQL Server review
+(double-entry ledger, composite foreign keys, filtered uniques, JSON checks, money-as-minor-units) and re-centres them on the core BRS
+concepts: virtual aggregation, hard lock (switch-off), multi-price pool merge, ±5 % tolerance, OTP/QR chain-of-custody, and automated
+multi-party split-escrow. The result is a cleaner, implementable canonical schema for MVP while remaining extensible to the fuller commerce
+and trust layers shown in the review model.
+
+
+--- PAGE 2 ---
+AgriLot Canonical DB Schema v2.0
+Revised · BRS aligned
+Logical + Physical Guidance
+Page 2
+1. Revision Principles & Mapping
+1.1 What Was Kept / Strengthened from the 44-Table Review
+• Money stored exclusively as minor units (BIGINT / DECIMAL(20,0) cents) with explicit currency_code.
+• Double-entry ledger pattern (accounts → transactions → balanced entries) for auditability of all money movement.
+• Composite foreign keys where a child must stay consistent with a parent’s identity (e.g. listing belongs to a specific farmer).
+• Filtered / partial unique indexes for real-world invariants (one active pool per aggregator/crop/radius, one open dispute per allocation, etc.).
+• Immutable audit_events with before/after JSON snapshots.
+• Strict status enums enforced by CHECK constraints.
+• Idempotency keys on all money-moving and stock-moving operations.
+1.2 What Was Simplified / Re-centred for AgriLot MVP
+• The review model’s generic “orders / order_lines / checkout_groups” is specialised into Aggregation Pools + Escrow Transactions + Sub-Allocations,
+which is the actual commercial unit of AgriLot.
+• Listings map directly to the BRS crop_listings with explicit pool_id and agreed_price_per_kg once locked.
+• QA / pack-set complexity is deferred; MVP uses grade + photo evidence + OTP/QR only.
+• Complaints are modelled as the BRS dispute freeze on a single escrow sub-allocation rather than a full multi-stage case management system (can
+be expanded later).
+• Stock events are reduced to the custody states already defined in the BRS (LOCKED → COLLECTED → DELIVERED).
+1.3 Domain Map (Canonical)
+Domain
+Core Tables
+BRS Anchor
+Identity & Access
+users, user_roles, user_sessions, one_time_tokens, user_consents
+§5 Registration, AuthN, AuthZ
+Profiles & KYC
+farmer_profiles, aggregator_profiles, buyer_profiles, payout_accounts,
+verification_checks
+§5 KYC/FICA
+Catalog & Geo
+crops, crop_configs, regions / districts
+§7 Module A thresholds
+Supply (Listings)
+crop_listings, listing_photos
+§6 + §7 Module A
+Aggregation
+aggregation_pools, pool_memberships
+§7 Modules B, C
+Demand
+buyer_requests
+§7 Module C, D
+Escrow & Settlement
+escrow_transactions, escrow_sub_allocations, payments
+§7 Modules E, F
+Custody & Quality
+custody_events, disputes, dispute_evidence
+§7 Modules F, G
+Ledger (Money Trail)
+ledger_accounts, ledger_transactions, ledger_entries, fee_rules
+Financial integrity
+Trust & Analytics
+reliability_events, audit_events, notifications
+§7 Module H + Non-func
+Classifieds
+classified_ads
+§7 Module I
+
+
+--- PAGE 3 ---
+AgriLot Canonical DB Schema v2.0
+Revised · BRS aligned
+Logical + Physical Guidance
+Page 3
+2. Identity & Access Domain
+users
+Central identity record. role is multi-valued via user_roles. kyc_status and account_status drive capability gates (PENDING_VERIFICATION users cannot
+list, pool or fund).
+Column
+Type
+Notes
+user_id
+UUID PK
+mobile_e164
+VARCHAR(20) UK
+Primary login identifier
+email_normalized
+VARCHAR(255) UK (filtered)
+Nullable; unique when present
+password_hash
+VARCHAR(255)
+Nullable for OTP-only users
+full_name
+VARCHAR(200) NN
+id_number_hash
+VARCHAR(128)
+Hashed; raw ID never stored long-term
+account_status
+ENUM NN
+PENDING_VERIFICATION | ACTIVE | RESTRICTED | SUSPENDED
+| CLOSED
+kyc_status
+ENUM NN
+PENDING | VERIFIED | REJECTED | EXPIRED
+reliability_score
+DECIMAL(5,2)
+Default 100; updated by reliability_events
+created_at / updated_at
+TIMESTAMPTZ NN
+user_roles
+Many-to-many. A user may hold FARMER + AGGREGATOR, etc. Active role is chosen per session.
+Columns: user_id FK, role ENUM (FARMER | AGGREGATOR | BUYER | ADMIN | ADVERTISER), granted_at, revoked_at.
+user_sessions / one_time_tokens / user_consents
+Sessions carry refresh-token family for logout-all-devices. OTPs for login, password reset and farm-gate pickup are stored hashed with expiry. Consents
+record POPIA bases (contract, legitimate interest, marketing).
+
+
+--- PAGE 4 ---
+AgriLot Canonical DB Schema v2.0
+Revised · BRS aligned
+Logical + Physical Guidance
+Page 4
+3. Profiles & Payout Domain
+Role-specific profile tables keep the users table lean and allow different KYC depth. Every payout-capable profile must have at least one
+verified payout_account.
+farmer_profiles
+user_id UK, primary_farm_gps (geography/point), district_code, farm_name, default_payout_account_id FK.
+aggregator_profiles
+user_id UK, business_type (INDIVIDUAL|COMPANY), cipc_number, vehicle_capacity_declaration, operating_districts[], default_payout_account_id.
+buyer_profiles
+user_id UK, cipc_number, vat_number, company_name, default_depot_gps, authorised_receivers JSONB.
+payout_accounts
+id, user_id FK, provider (bank|ewallet), account_ref (tokenised), currency_code, verification_status, is_default, created_at. Raw account numbers never
+stored after partner verification.
+verification_checks
+Tracks each FICA/KYC attempt with partner reference, result, and timestamp. Supports re-verification.
+
+
+--- PAGE 5 ---
+AgriLot Canonical DB Schema v2.0
+Revised · BRS aligned
+Logical + Physical Guidance
+Page 5
+4. Catalog, Listings & Supply Domain
+crops / crop_configs
+crops: crop_id, name, unit (kg|crate), active. crop_configs: crop_id FK, bulk_threshold_kg, default_tolerance_pct, platform_fee_bps,
+default_pool_expiry_hours, active. Admin-editable; drives the threshold routing engine.
+crop_listings (central supply record)
+Column
+Type
+Notes
+listing_id
+UUID PK
+farmer_profile_id
+UUID FK NN
+Composite integrity with farmer
+crop_id
+UUID FK NN
+grade
+ENUM NN
+A | B | C
+quantity_kg
+DECIMAL(12,3) NN
+> 0
+harvest_ready_date
+DATE NN
+expires_at
+TIMESTAMPTZ NN
+Valid-until
+status
+ENUM NN
+See state machine in BRS §8
+pool_id
+UUID FK
+Set when LOCKED_IN_POOL
+agreed_price_per_kg
+DECIMAL(12,4)
+Set on accept; minor units preferred
+agreed_price_minor
+BIGINT
+Cents; source of truth for payouts
+gps_lat / gps_lng
+DECIMAL
+Exact pin; masked until escrow
+district_code
+VARCHAR
+For heatmap & matching
+created_at / updated_at
+TIMESTAMPTZ
+Status values (normative): DRAFT, OPEN_FOR_POOL, OPEN_DIRECT_BULK, LOCKED_IN_POOL, LOCKED_DIRECT, COLLECTED_IN_TRANSIT,
+DELIVERED_COMPLETED, REJECTED_BACKFILL, DISPUTED, EXPIRED, ARCHIVED_SOLD, CANCELLED.
+listing_photos
+listing_id FK, object_key UK, content_type, captured_at, is_rejection_evidence BOOL. Live camera capture preferred.
+
+
+--- PAGE 6 ---
+AgriLot Canonical DB Schema v2.0
+Revised · BRS aligned
+Logical + Physical Guidance
+Page 6
+5. Aggregation Domain (Pools & Memberships)
+aggregation_pools
+Column
+Type
+Notes
+pool_id
+UUID PK
+aggregator_profile_id
+UUID FK NN
+crop_id / grade
+FK + ENUM
+target_kg
+DECIMAL NN
+current_kg
+DECIMAL NN
+Default 0; updated atomically on lock
+fixed_price_per_kg
+DECIMAL
+fixed_price_minor
+BIGINT NN
+Cents; source of truth
+radius_km
+DECIMAL NN
+center_gps
+GEOGRAPHY/POINT
+For radius queries
+expires_at
+TIMESTAMPTZ NN
+status
+ENUM NN
+OPEN | FILLING | FULL | PARTIAL_PITCH | MERGE_PROPOSED | MERGED |
+ESCROW_PENDING | ESCROW_FUNDED | IN_FULFILMENT | COMPLETED
+| EXPIRED | CANCELLED
+merged_parent_pool_id
+UUID FK
+Self-ref for merge
+buyer_request_id
+UUID FK
+Optional link to open demand
+created_at / updated_at
+TIMESTAMPTZ
+Critical constraint: partial unique index ensuring at most one active (non-terminal) pool per (aggregator_profile_id, crop_id, grade) inside an overlapping
+radius (application + DB check).
+pool_memberships
+pool_id FK, listing_id FK UK (a listing can belong to only one pool), farmer_profile_id FK, quantity_kg, agreed_price_minor, locked_at, status. This is the join
+that makes multi-price merge trivial: each membership carries its own price.
+
+
+--- PAGE 7 ---
+AgriLot Canonical DB Schema v2.0
+Revised · BRS aligned
+Logical + Physical Guidance
+Page 7
+6. Escrow, Payments & Sub-Allocations
+escrow_transactions
+One per commercial deal (a pool, a merged set of pools, or a direct lot). gross_amount_minor, platform_fee_minor, currency_code, gateway_ref, status
+(CREATED | AWAITING_DEPOSIT | FUNDED | IN_FULFILMENT | SETTLED | REFUNDED | PARTIAL_SETTLED), funded_at, settled_at. Idempotency
+key required.
+escrow_sub_allocations
+The atomic payout unit. One row per farmer (or aggregator margin, or platform fee) inside an escrow_transaction. Columns: alloc_id, tx_id FK,
+recipient_user_id, role (FARMER|AGGREGATOR|PLATFORM), weight_kg, payout_amount_minor, pickup_otp_hash, delivery_qr_hash, status
+(EARMARKED | COLLECTED | DELIVERED | PAID_OUT | REJECTED | DISPUTED | REFUNDED). This table is what makes multi-price merge and partial
+rejection safe.
+payments
+Gateway interaction log. provider_name, provider_reference, idempotency_key UK, method (eft|card), amount_minor, status
+(initiated|pending|succeeded|failed|refunded). Links to escrow_transactions.
+
+
+--- PAGE 8 ---
+AgriLot Canonical DB Schema v2.0
+Revised · BRS aligned
+Logical + Physical Guidance
+Page 8
+7. Custody Events & Disputes
+custody_events
+Append-only log of OTP verification, QR scan, weight recorded, etc. alloc_id FK, event_type, actor_user_id, payload JSONB, occurred_at, gps if available.
+Supports the chain-of-custody requirement and audit.
+disputes
+Raised against a single escrow_sub_allocation (the rejected farmer slice). alloc_id FK, reason_code, status (OPEN | UNDER_REVIEW |
+RESOLVED_RELEASE | RESOLVED_REFUND | RESOLVED_PARTIAL), farmer_notes, admin_notes, resolved_at, resolved_by. Only one open dispute
+per allocation (filtered unique).
+dispute_evidence
+dispute_id FK, object_key, content_type, uploaded_by, created_at. Mandatory photos on rejection flow into here.
+
+
+--- PAGE 9 ---
+AgriLot Canonical DB Schema v2.0
+Revised · BRS aligned
+Logical + Physical Guidance
+Page 9
+8. Ledger Domain (Financial Integrity)
+Even though the licensed escrow partner moves the money, AgriLot maintains a double-entry ledger for internal control, fee calculation, and
+audit. This is adopted directly from the strong pattern in the 44-table review.
+ledger_accounts
+code UK, type (ASSET|LIABILITY|REVENUE|EXPENSE|WALLET|ORDER_ESCROW), user_id or order/tx link, currency_code, is_active.
+ledger_transactions + ledger_entries
+Header with idempotency_key. Entries: debit_account_id, credit_account_id, amount_minor, entry_number (monotonic per transaction). CHECK: debit ≠
+credit, amount > 0. Balanced-pair enforcement is application + constraint level.
+fee_rules
+Versioned platform fee. product/crop category, rate_basis_points (e.g. 300 = 3 %), valid_from / valid_to. Unique on (category, valid_from). Allows historical
+fee reconstruction.
+
+
+--- PAGE 10 ---
+AgriLot Canonical DB Schema v2.0
+Revised · BRS aligned
+Logical + Physical Guidance
+Page 10
+9. Trust, Audit, Notifications & Classifieds
+reliability_events
+user_id, event_type (fulfilment|cancel|reject|dispute_won|dispute_lost), reference_id, delta_score, created_at. Feeds reliability_score on users.
+audit_events
+Append-only. actor_user_id, action, entity_type, entity_id, before_data JSONB, after_data JSONB, request_id, occurred_at. Every status transition on
+listings, pools, escrow and disputes is logged.
+notifications
+user_id, event_type, title, body, channel_hint (push|whatsapp|sms), read_at, created_at. Mirrors the notification matrix in the wireframes.
+classified_ads
+poster_user_id, category (LAND_SALE|LAND_LEASE|EQUIPMENT|INPUTS), title, price_minor, district, description, photos[], contact_phone, is_featured,
+approval_status (PENDING_APPROVAL|APPROVED|REJECTED), expires_at. No escrow link — pure lead-gen.
+
+
+--- PAGE 11 ---
+AgriLot Canonical DB Schema v2.0
+Revised · BRS aligned
+Logical + Physical Guidance
+Page 11
+10. Critical Indexes, Constraints & Invariants
+10.1 Must-Have Unique / Partial Indexes
+• users(mobile_e164) UNIQUE
+• users(email_normalized) UNIQUE WHERE email_normalized IS NOT NULL
+• crop_listings(listing_id) and status transitions audited
+• One active pool per (aggregator_profile_id, crop_id, grade) — partial unique or exclusion constraint
+• pool_memberships(listing_id) UNIQUE — a listing can be in only one pool
+• escrow_sub_allocations: one open DISPUTED row per alloc_id (filtered)
+• payments(idempotency_key) UNIQUE; ledger_transactions(idempotency_key) UNIQUE
+• payout_accounts: one is_default = true per user (filtered unique)
+10.2 Money & Quantity Invariants
+• All *_minor columns ≥ 0; quantity_kg > 0
+• escrow_sub_allocations.payout_amount_minor must equal weight_kg × agreed price (within rounding policy)
+• Sum of sub-allocation payouts + platform fee = escrow gross (within 1 cent tolerance)
+• Ledger entries for a transaction must balance (sum debits = sum credits)
+10.3 Geo & Matching
+• PostGIS (or geography type) index on farm GPS and pool center for radius queries
+• District/region code indexed for heatmap aggregation
+10.4 Soft-Delete / Retention
+• Prefer status = CLOSED / ARCHIVED over hard deletes for users and listings
+• Audit and ledger tables are append-only; retention policy applied by partition or archival job
+
+
+--- PAGE 12 ---
+AgriLot Canonical DB Schema v2.0
+Revised · BRS aligned
+Logical + Physical Guidance
+Page 12
+11. Mapping from the 44-Table Review Model
+The following table shows how the major objects in the SQL Server review map into the canonical model. This preserves the ability to expand
+later without breaking the MVP.
+Review Table / Concept
+Canonical Equivalent
+Notes
+users + user_roles + sessions
+users, user_roles, user_sessions
+Direct
+farmer_profiles / buyer_profiles
+farmer_profiles, aggregator_profiles, buyer_profiles
+Split aggregator out
+listings + listing_photos
+crop_listings + listing_photos
+Renamed; status machine from BRS
+lots / pack_sets / qa_*
+Deferred / simplified
+MVP uses grade + photos + OTP only
+orders + order_lines
+escrow_transactions + escrow_sub_allocations +
+pool_memberships
+Specialised to AgriLot deal unit
+payments + escrow_accounts
+payments + escrow_transactions
+Merged concepts
+ledger_* + fee_rules
+ledger_* + fee_rules
+Kept almost as-is
+complaint_cases + photos
+disputes + dispute_evidence
+Simplified to allocation-level freeze
+stock_events / movements
+custody_events
+Reduced to custody chain
+audit_events + notifications
+audit_events + notifications
+Kept
+shortfall_records
+Optional analytics later
+Can be derived from expired pools
+classified / ads
+classified_ads
+Kept as lead-gen
+
+
+--- PAGE 13 ---
+AgriLot Canonical DB Schema v2.0
+Revised · BRS aligned
+Logical + Physical Guidance
+Page 13
+12. Implementation Notes for Engineers
+12.1 Recommended Engine
+PostgreSQL 15+ with PostGIS for geo. UUID primary keys (gen_random_uuid()). TIMESTAMPTZ everywhere. JSONB for flexible payloads
+(audit, triage, authorised receivers). If SQL Server is mandated, map TIMESTAMPTZ → DATETIME2(3), JSONB → NVARCHAR(MAX) +
+ISJSON checks, geography → geography type, and replace partial uniques with filtered indexes.
+12.2 Migration & Seeding
+• Seed crops + crop_configs for the pilot corridor (tomatoes, spinach, etc.).
+• Seed districts / regions for Ga-Rankuwa / Brits / North West / Gauteng.
+• Seed fee_rules with the launch 3 % (300 bps) platform fee.
+• All money columns in minor units from day one — never store floating-point currency.
+12.3 Application-Level Invariants (Cannot Rely on DB Alone)
+• Hard lock must be atomic: UPDATE listing status + INSERT pool_membership + UPDATE pool.current_kg in one transaction.
+• Contact unmasking only after escrow_transactions.status = FUNDED.
+• Payout trigger only after DELIVERED_COMPLETED and only once (idempotency key).
+• Dispute freeze affects only the contested sub-allocation; other allocations in the same tx continue.
+End of AgriLot Canonical Database Schema v2.0. This model is the data-layer companion to Enterprise BRS v2.0 and the Visual Wireframes v2.1. © 2026 AgriLot,
+South Africa.
